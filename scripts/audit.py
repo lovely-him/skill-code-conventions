@@ -11,6 +11,7 @@
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -27,6 +28,8 @@ REPORT_NAME = "report.json"
 REPORT_MD = "report.md"
 
 FINDING_FIELDS = ("file", "line", "evidence", "hint")
+# 按后缀挑解释器；表外后缀要求脚本自己可执行、带 shebang
+RUNNERS = {".py": [sys.executable], ".mjs": ["node"], ".js": ["node"], ".sh": ["bash"]}
 
 
 def _output_dir(root):
@@ -35,11 +38,20 @@ def _output_dir(root):
     return path
 
 
+def _runner(script):
+    prefix = RUNNERS.get(script.suffix)
+    if prefix is None:
+        if not os.access(script, os.X_OK):
+            raise RuntimeError(f"{script.name} 后缀不在 {sorted(RUNNERS)} 里，也不可执行")
+        prefix = [str(script)]
+    return prefix
+
+
 def _run_project(target, root):
     """project: 脚本的契约：`<脚本> --json <root>`，stdout 回 {"findings": [...]}。"""
     script = Path(root) / target
     proc = subprocess.run(
-        [sys.executable, str(script), "--json", str(root)],
+        _runner(script) + [str(script), "--json", str(root)],
         capture_output=True,
         text=True,
         cwd=str(root),
