@@ -1,41 +1,72 @@
-"""与语言无关的通用检查。
+"""内置通用检查。
 
-每个检查都是纯函数：收仓库根，回 findings 列表；空列表表示没问题。
-findings 里的每一项只有四个字段：file / line / evidence / hint。
+每个检查都是纯函数：`(root: Path) -> list[dict]`，空列表表示没问题。
+finding 字段：`file` / `line` / `evidence` / `hint`；`rule` 由调用方按 `CHECKS` 的键补上。
 """
+
+from __future__ import annotations
 
 import re
 import subprocess
 from pathlib import Path
 
-# 只跳「肯定不该审」的目录；具体工程想加，写进它自己的 project: 脚本里。
-# tmp 类目录里通常是第三方检出或构建缓存，审它等于审别人的代码。
+# 只跳「肯定不该审」的目录。第三方依赖目录：IDF 的 managed_components、
+# PIO 的 libdeps——审它们等于审别人的代码。
 SKIP_DIRS = {
     ".git",
     ".venv",
     "venv",
     "node_modules",
     "__pycache__",
-    ".audit",
     ".mypy_cache",
     ".pytest_cache",
     "dist",
-    "dist-standalone",
     "build",
     "vendor",
-    "tmp",
-    ".tmp",
+    "managed_components",
+    "libdeps",
+    ".cache",
 }
 
-CODE_SUFFIXES = {".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".c", ".h", ".sh"}
+CODE_SUFFIXES = {
+    ".c", ".h", ".cc", ".cpp", ".hpp",
+    ".py", ".sh", ".bash", ".js", ".ts", ".go", ".rs",
+}
 
-# 文件名看不出职责时最常撞上的几个词。够用即可——某个工程要加自己的禁词，
-# 写在它自己的 project: 脚本里，不要往这里堆。
-VAGUE_NAMES = {"utils", "util", "helpers", "helper", "common", "base", "misc"}
+# 构建脚本按文件名纳入：它们的注释同样不许带文档锚点。
+BUILD_NAMES = {"CMakeLists.txt"}
+BUILD_SUFFIXES = {".cmake"}
+
+
+def iter_code_files(root):
+    """要审的代码文件：源码后缀 + 构建脚本。"""
+    for path in walk_sources(root):
+        if path.name in BUILD_NAMES or path.suffix in CODE_SUFFIXES or path.suffix in BUILD_SUFFIXES:
+            yield path
+
+
+def walk_sources(root):
+    """遍历工程里的源文件，跳过依赖目录、产物目录、子模块与 .gitignore 排除的目录。"""
+    root = Path(root)
+    nested = {
+        item.parent.relative_to(root).as_posix()
+        for item in root.rglob(".git")
+        if item.parent != root
+    }
+    ignored = _ignored_dirs(root)
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(root).as_posix()
+        if any(relative == module or relative.startswith(module + "/") for module in nested | ignored):
+            continue
+        if any(part in SKIP_DIRS for part in Path(relative).parts):
+            continue
+        yield path
 
 
 def _ignored_dirs(root):
-    """仓库 .gitignore 整目录排除掉的目录；没装 git 就当没有。"""
+    """仓库 .gitignore 整目录排除掉的目录；不是 git 仓库就当没有。"""
     try:
         proc = subprocess.run(
             ["git", "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
@@ -51,68 +82,76 @@ def _ignored_dirs(root):
     return {item.rstrip("/") for item in proc.stdout.split("\0") if item}
 
 
-def walk_sources(root):
-    """遍历仓库里的源文件，跳过依赖、产物目录、子模块与 .gitignore 排除的目录。"""
-    root = Path(root)
-    nested = {
-        item.parent.relative_to(root).as_posix()
-        for item in root.rglob(".git")
-        if item.parent != root
-    }
-    ignored = _ignored_dirs(root)
-    for path in sorted(root.rglob("*")):
-        if not path.is_file():
-            continue
-        relative = path.relative_to(root)
-        as_text = relative.as_posix()
-        if any(as_text == module or as_text.startswith(module + "/") for module in nested | ignored):
-            continue
-        if any(part in SKIP_DIRS for part in relative.parts):
-            continue
-        yield path
-
-
 def _relative(path, root):
-    return str(Path(path).relative_to(root))
+    return Path(path).relative_to(root).as_posix()
 
 
-def no_vague_file_names(root):
-    """文件名命中禁词（utils / helpers / common …）。"""
+# 注释里的文档锚点：别处文档名、章节符号、第 N 节、体系编号。
+DOC_ANCHOR = re.compile(
+    r"[A-Za-z0-9_./\\-]+\.md\b"
+    r"|§"
+    r"|第\s*[\d.]+\s*节"
+    r"|\bL\d{2}\b"
+    r"|\b[TCSF]-\d+\b"
+    r"|\bR-(?:[A-Z]+-)?\d+\b"
+)
+
+# `#` 在 shell、python 与 CMake 里起注释，在 C 系里是预处理指令；反过来的 `//` 在
+# python 里只出现在字符串的 URL 里。按文件选标记，免得把 URL 与预处理行当成注释。
+HASH_COMMENT_SUFFIXES = {".py", ".sh", ".bash"}
+
+
+def _uses_hash_comments(path):
+    return path.name in BUILD_NAMES or path.suffix in BUILD_SUFFIXES or path.suffix in HASH_COMMENT_SUFFIXES
+
+
+def _comment_text(line, path):
+    """取一行的注释部分；没注释回空串。整行注释取整行，行尾注释取标记之后。"""
+    marks = ("#",) if _uses_hash_comments(path) else ("//", "/*")
+    stripped = line.lstrip()
+    if stripped.startswith(("/*", "*") + marks):
+        return stripped
+    hits = [position for position in (line.find(mark) for mark in marks) if position != -1]
+    return line[min(hits) :] if hits else ""
+
+
+def no_doc_anchors(root):
+    """注释里出现了指向别处文档的锚点。"""
     findings = []
-    for path in walk_sources(root):
-        if path.suffix not in CODE_SUFFIXES:
+    for path in iter_code_files(root):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
             continue
-        if path.stem.lower() in VAGUE_NAMES:
+        for number, line in enumerate(text.splitlines(), start=1):
+            comment = _comment_text(line, path)
+            if not comment or not DOC_ANCHOR.search(comment):
+                continue
             findings.append(
                 {
                     "file": _relative(path, root),
-                    "line": 1,
-                    "evidence": f"文件名 {path.name}",
-                    "hint": "按职责命名，或拆到具体业务模块里",
+                    "line": number,
+                    "evidence": comment.strip()[:120],
+                    "hint": "锚点删掉：约束就地写清，出处只留文档名与版本",
                 }
             )
     return findings
 
 
-# 判「这个名字存的就是凭据」，不是「这个名字提到了凭据」：
-# 要求口令词是标识符的收尾（DB_PASSWORD ✓、API_KEY ✓、JWT_SECRET_ENV_VAR ✗、
-# PASSWORD_HASH_ALGORITHM ✗），否则存的是名字、算法、字段名这类东西。
 SECRET_WORDS = {"PASSWORD", "PASSWD", "SECRET", "TOKEN", "API_KEY", "ACCESS_KEY", "PRIVATE_KEY"}
 
-# 必须按「赋值目标」判，不能按「这一行提到了 password 且这行有字符串」判：
-# 否则 add_argument("--password")、{"key": "password"} 这类全是误报。
+# 按「赋值目标」判，不能按「这一行提到了 password 且有字符串」判：
+# 否则 add_argument("--password")、{"key": "password"} 全是误报。
 ASSIGN = re.compile(
     r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)"
     r"\s*(?::[^=]{0,80})?(?::=|=|:)\s*(.+?)\s*$"
 )
-# 只认「值本身就是字面量」；不含 f-string——那是拼出来的，不是写死的
 LITERAL_VALUE = re.compile(r"""^[rbuRBU]{0,2}(?:"([^"]*)"|'([^']*)')""")
 
 COMMENT_START = ("#", "//", "*")
 
 
 def _literal(rhs):
-    """RHS 以字符串字面量开头就返回它的内容，否则 None。"""
     matched = LITERAL_VALUE.match(rhs)
     if not matched:
         return None
@@ -120,7 +159,7 @@ def _literal(rhs):
 
 
 def _names_secret(identifier):
-    """标识符的收尾是不是口令词。"""
+    """标识符收尾是不是口令词：DB_PASSWORD ✓，JWT_SECRET_ENV_VAR ✗。"""
     parts = [part.upper() for part in re.split(r"[._]", identifier) if part]
     if not parts:
         return False
@@ -128,11 +167,9 @@ def _names_secret(identifier):
 
 
 def no_hardcoded_secrets(root):
-    """凭据、口令这类东西直接写成字面量。"""
+    """口令、密钥被直接写成字符串字面量。"""
     findings = []
-    for path in walk_sources(root):
-        if path.suffix not in CODE_SUFFIXES:
-            continue
+    for path in iter_code_files(root):
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -152,36 +189,7 @@ def no_hardcoded_secrets(root):
                     "file": _relative(path, root),
                     "line": number,
                     "evidence": stripped[:120],
-                    "hint": "移到 .env 或环境变量，并补 .env.example",
-                }
-            )
-    return findings
-
-
-# 指别处文档的具体节号：文档名后紧跟 §数字 或「第 N 节」
-DOC_SECTION_REF = re.compile(r"[\w./\\-]+\.(?:md|markdown)\s*(?:§\s*\d|第\s*[\d.]+\s*节)", re.I)
-
-
-def no_doc_section_refs(root):
-    """代码里让读者跳去别处文档的具体节号。"""
-    findings = []
-    for path in walk_sources(root):
-        if path.suffix not in CODE_SUFFIXES:
-            continue
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        for number, line in enumerate(text.splitlines(), start=1):
-            matched = DOC_SECTION_REF.search(line)
-            if not matched:
-                continue
-            findings.append(
-                {
-                    "file": _relative(path, root),
-                    "line": number,
-                    "evidence": matched.group(0),
-                    "hint": "把判据就地写清楚，或只留文档名、不指节号",
+                    "hint": "移到 .env，并补 .env.example",
                 }
             )
     return findings
