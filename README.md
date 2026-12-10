@@ -15,16 +15,19 @@ Python 3.10+，纯标准库。
 ## 开发后
 
 ```bash
-python3 scripts/audit.py --root <工程根> [--checks <脚本目录>]
+python3 scripts/audit.py --root <工程根> [--checks <目录或入口>]
 ```
 
-默认在 `<工程根>/tools/checks/` 找工程检查脚本；没有就只跑内置检查。
+`--checks` 给目录就逐个跑其中的 `*.py`；给一个文件就把它当作工程自己的检查入口，
+整体跑一次。不给时默认找 `<工程根>/tools/checks/`，没有就只跑内置检查。
+
+自检（改完内置检查跑一次）：`python3 selfcheck.py`。
 
 ## 分工
 
 | 放在哪 | 写什么 | 谁判 |
 | --- | --- | --- |
-| 本目录 `CONVENTIONS.md` | 修改原则 / 注释 / 脚本 / 文档 | AI 按判据逐条判，其中 R-05、R-09 另有内置脚本 |
+| 本目录 `CONVENTIONS.md` | 修改原则 / 注释 / 脚本 / 文档 | AI 按判据逐条判，其中 R-05、R-07、R-08、R-09 另有内置脚本 |
 | 工程自己的文档 + 工程检查脚本 | 目录结构、分层、依赖方向、数据与逻辑的边界 | 工程脚本 |
 
 工程层规则为什么不在这个 skill 里：每个工程的开发语义与环境不同，目录结构约定也不同，写不出通用判据。
@@ -32,13 +35,16 @@ python3 scripts/audit.py --root <工程根> [--checks <脚本目录>]
 ## 检查脚本契约
 
 ```
-python3 <脚本> --json <工程根>
+<脚本> --json <工程根>
 ```
 
 - stdout：`{"findings": [{"rule", "file", "line", "evidence", "hint"}]}`
 - `file` 相对工程根，`line` 从 1 开始，`evidence` 是代码原文
 - 退出码 0 = 脚本跑通了（查出问题也算跑通）；非 0 = 脚本自身出错
+- 入口以直接执行方式启动：可执行 + shebang，或 `.py`（无执行位时回退解释器）
 - 内置检查不写规则编号：它们的 `rule` 就是 `scripts/checks/` 里登记的检查名
+
+内置检查四条：文档锚点（注释与 docstring 里出现 `*.md` / `§` / `L01` / `R-01` 这类锚点）、入口三段式、入口与辅助源码平铺混放、硬编码凭据。
 
 `audit.py` 的退出码：`0` = 检查跑完；`2` = 检查工具本身出错（脚本崩溃、输出不是 JSON、缺字段）。**不把「查出问题」塞进退出码**，否则「工具坏了」会被当成「代码坏了」。
 
@@ -48,7 +54,9 @@ python3 <脚本> --json <工程根>
 SKILL.md              两件事怎么做
 CONVENTIONS.md        通用约束，唯一一份
 scripts/audit.py      运行检查、汇总报告
-scripts/checks/       内置通用检查（R-05 文档锚点、R-09 硬编码凭据）
+scripts/checks/       内置通用检查（文档锚点 / 入口三段式 / 混放 / 硬编码凭据）
+examples/             自检靶场
+selfcheck.py          拿内置检查跑靶场与 skill 自身
 ```
 
 ## License

@@ -6,6 +6,7 @@ finding 字段：`file` / `line` / `evidence` / `hint`；`rule` 由调用方按 
 
 from __future__ import annotations
 
+import ast
 import re
 import subprocess
 from pathlib import Path
@@ -115,6 +116,30 @@ def _comment_text(line, path):
     return line[min(hits) :] if hits else ""
 
 
+def _docstring_lines(path):
+    """Python 的 docstring 等同于注释：返回 [(行号, 该行文本)]。"""
+    if path.suffix != ".py":
+        return []
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    except (SyntaxError, ValueError):
+        return []
+    lines = []
+    holders = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+    for node in ast.walk(tree):
+        if not isinstance(node, holders) or not node.body:
+            continue
+        first = node.body[0]
+        if not isinstance(first, ast.Expr):
+            continue
+        value = first.value
+        if not (isinstance(value, ast.Constant) and isinstance(value.value, str)):
+            continue
+        for offset, line in enumerate(value.value.splitlines()):
+            lines.append((first.lineno + offset, line))
+    return lines
+
+
 def no_doc_anchors(root):
     """注释里出现了指向别处文档的锚点。"""
     findings = []
@@ -123,9 +148,10 @@ def no_doc_anchors(root):
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        for number, line in enumerate(text.splitlines(), start=1):
-            comment = _comment_text(line, path)
-            if not comment or not DOC_ANCHOR.search(comment):
+        candidates = [(number, _comment_text(line, path)) for number, line in enumerate(text.splitlines(), start=1)]
+        candidates += _docstring_lines(path)
+        for number, comment in candidates:
+            if not comment or "://" in comment or not DOC_ANCHOR.search(comment):
                 continue
             findings.append(
                 {

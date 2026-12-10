@@ -30,8 +30,12 @@ compatibility: "Requires Python 3.10+. 纯标准库，无第三方依赖。"
 4. **跑**：
 
    ```bash
-   python3 <本 skill>/scripts/audit.py --root <工程根> [--checks <脚本目录>]
+   python3 <本 skill>/scripts/audit.py --root <工程根> [--checks <目录或入口>]
    ```
+
+   `--checks` 两种形态：给**目录**就逐个跑里面的 `*.py`（`_` 开头的是被调用的辅助，
+   跳过）；给**一个文件**就把它当成工程自己的检查入口，整体跑一次。工程已经有入口的
+   （比如 `tools/check/check.sh`），用后一种。
 
 5. **逐条判通用规则**：`CONVENTIONS.md` 的 R-01~R-12 由你按判据字面判，不与脚本结论重复。
 6. **合并成一份报告**交给用户。
@@ -39,15 +43,18 @@ compatibility: "Requires Python 3.10+. 纯标准库，无第三方依赖。"
 ## 检查脚本契约
 
 ```
-python3 <脚本> --json <工程根>
+<脚本> --json <工程根>
 ```
 
 - stdout 输出 `{"findings": [{"rule", "file", "line", "evidence", "hint"}]}`
 - `file` 相对工程根，`line` 从 1 开始，`evidence` 是代码原文
 - **退出码 0 = 脚本跑通了**（查出问题也算跑通）；非 0 = 脚本自身出错
 - 没发现就输出 `{"findings": []}`，不要打印别的东西
+- 以「直接执行」启动：入口要么可执行且带 shebang，要么是 `.py`（没执行位时回退到
+  当前解释器）
 
-`audit.py` 会同时跑内置通用检查（R-05 文档锚点、R-09 硬编码凭据）和 `--checks` 下的脚本。
+`audit.py` 会同时跑内置通用检查（R-05 文档锚点、R-07 入口三段式、R-08 入口与辅助
+混放、R-09 硬编码凭据）和 `--checks` 指向的工程检查。
 
 ## 报告
 
@@ -65,5 +72,7 @@ python3 <脚本> --json <工程根>
 SKILL.md              本节：两件事怎么做
 CONVENTIONS.md        通用约束，唯一一份
 scripts/audit.py      运行检查、汇总报告
-scripts/checks/       内置通用检查（对应 R-05、R-09）
+scripts/checks/       内置通用检查（文档锚点 / 入口三段式 / 混放 / 硬编码凭据）
+examples/             自检靶场：violating 与 clean 一对孪生样例
+selfcheck.py          拿内置检查跑靶场与 skill 自身
 ```

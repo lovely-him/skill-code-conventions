@@ -2,12 +2,19 @@
 """跑检查脚本，汇总成一份报告。
 
 用法:
-    python3 audit.py --root <工程根> [--checks <脚本目录>] [--json] [--out <文件>]
+    python3 audit.py --root <工程根> [--checks <目录或入口>] [--json] [--out <文件>]
+
+`--checks` 两种形态：
+    目录    逐层跑目录下的 *.py（跳过 `_` 开头，它们是被调用的辅助）
+    单个文件  把它当成工程自己的检查入口，整体跑一次
 
 工程检查脚本契约:
-    python3 <脚本> --json <工程根>
+    <脚本> --json <工程根>
     退出码 0 = 脚本跑通了（查出问题也算跑通）；非 0 = 脚本自身出错
     stdout: {"findings": [{"rule", "file", "line", "evidence", "hint"}]}
+
+入口以「直接执行」方式启动：要么可执行且带 shebang，要么是 `.py`（无可执行位时
+回退到当前解释器）。
 
 退出码:
     0 = 检查跑完（有没有违规都算跑完）
@@ -18,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -33,10 +41,13 @@ class ToolError(Exception):
     """检查工具自身坏了，与「查出问题」不是一回事。"""
 
 
-def discover(checks_dir: Path) -> list[Path]:
-    if not checks_dir.is_dir():
+def discover(checks: Path) -> list[Path]:
+    """`--checks` 指向目录时取其中每个 *.py；指向文件时它就是唯一入口。"""
+    if checks.is_file():
+        return [checks]
+    if not checks.is_dir():
         return []
-    return sorted(path for path in checks_dir.glob("*.py") if not path.name.startswith("_"))
+    return sorted(path for path in checks.glob("*.py") if not path.name.startswith("_"))
 
 
 def run_builtin(root: Path) -> list[dict]:
@@ -48,10 +59,19 @@ def run_builtin(root: Path) -> list[dict]:
     return findings
 
 
+def _command(script: Path) -> list[str]:
+    """可执行的直接跑；`.py` 没执行位时回退到当前解释器。"""
+    if os.access(script, os.X_OK):
+        return [str(script)]
+    if script.suffix == ".py":
+        return [sys.executable, str(script)]
+    return [str(script)]
+
+
 def run_script(script: Path, root: Path) -> list[dict]:
     try:
         proc = subprocess.run(
-            [sys.executable, str(script), "--json", str(root)],
+            _command(script) + ["--json", str(root)],
             cwd=str(root),
             capture_output=True,
             text=True,
@@ -59,6 +79,8 @@ def run_script(script: Path, root: Path) -> list[dict]:
         )
     except subprocess.TimeoutExpired as exc:
         raise ToolError(f"{script.name} 超时未结束") from exc
+    except OSError as exc:
+        raise ToolError(f"{script.name} 启动不了（要可执行位 + shebang）：{exc}") from exc
 
     if proc.returncode != 0:
         tail = (proc.stderr or proc.stdout).strip()[-800:]
@@ -109,7 +131,7 @@ def render_markdown(root: Path, scripts: list[Path], findings: list[dict]) -> st
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="跑检查脚本并汇总成报告")
     parser.add_argument("--root", required=True, help="工程根目录")
-    parser.add_argument("--checks", help="工程检查脚本目录（默认 <工程根>/tools/checks）")
+    parser.add_argument("--checks", help="工程检查目录或入口（默认 <工程根>/tools/checks）")
     parser.add_argument("--json", action="store_true", help="输出原始 JSON 而不是 markdown")
     parser.add_argument("--out", help="写入文件，而不是打到 stdout")
     args = parser.parse_args(argv)
